@@ -10,9 +10,15 @@ const geistMono = Geist_Mono({
 })
 
 export const metadata: Metadata = {
-  title: 'v0 App',
-  description: 'Created with v0',
+  title: 'Expenses — Track your spending',
+  description:
+    'A fast, private, on-device expense tracker. Log spending, set budgets, see insights, and manage recurring bills across currencies.',
   generator: 'v0.app',
+  appleWebApp: {
+    capable: true,
+    title: 'Expenses',
+    statusBarStyle: 'default',
+  },
   icons: {
     icon: [
       {
@@ -34,9 +40,11 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   colorScheme: 'light dark',
+  maximumScale: 1,
+  userScalable: false,
   themeColor: [
-    { media: '(prefers-color-scheme: light)', color: 'white' },
-    { media: '(prefers-color-scheme: dark)', color: 'black' },
+    { media: '(prefers-color-scheme: light)', color: '#f7faf7' },
+    { media: '(prefers-color-scheme: dark)', color: '#1a2420' },
   ],
 }
 
@@ -46,8 +54,11 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" className={`${geistSans.variable} ${geistMono.variable}`}>
-      <body className="font-sans antialiased">
+    <html
+      lang="en"
+      className={`${geistSans.variable} ${geistMono.variable} bg-background`}
+    >
+      <body className="font-sans antialiased bg-background">
         {children}
         {process.env.NODE_ENV === 'production' && <Analytics />}
       </body>
