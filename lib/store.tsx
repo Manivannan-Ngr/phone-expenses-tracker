@@ -12,6 +12,21 @@ import {
 import { addMonths, addWeeks, addYears, formatISO, parseISO } from "date-fns"
 import { DEFAULT_CATEGORIES } from "./categories"
 import { convert } from "./currency"
+import {
+  appDataToWorkbook,
+  downloadExcel,
+  readExcelFile,
+  workbookToAppData,
+} from "./excel"
+import {
+  clearSavedHandle,
+  ensurePermission,
+  getSavedHandle,
+  isFileSystemSupported,
+  pickExcelFile,
+  readHandle,
+  writeHandle,
+} from "./file-storage"
 import type {
   AppData,
   Category,
@@ -139,6 +154,19 @@ function processRecurring(data: AppData): AppData {
   return { ...data, recurring, expenses: [...newExpenses, ...data.expenses] }
 }
 
+export interface FileStatus {
+  /** Browser supports auto-save to a real device file (desktop Chrome/Edge). */
+  supported: boolean
+  /** A file is connected and being auto-saved. */
+  connected: boolean
+  /** Connected file name, if any. */
+  fileName: string | null
+  /** A file is remembered but needs the user to re-grant permission. */
+  needsPermission: boolean
+  /** Timestamp of the last successful auto-save. */
+  lastSaved: number | null
+}
+
 interface StoreContextValue {
   data: AppData
   ready: boolean
@@ -153,6 +181,18 @@ interface StoreContextValue {
   deleteRecurring: (id: string) => void
   setBaseCurrency: (code: string) => void
   resetAll: () => void
+  /** Excel file storage */
+  fileStatus: FileStatus
+  /** Connect (pick/create) an .xlsx file for auto-save. Desktop Chromium only. */
+  connectExcelFile: () => Promise<void>
+  /** Re-grant permission to a remembered file and resume auto-save. */
+  reconnectExcelFile: () => Promise<void>
+  /** Stop auto-saving and forget the file. */
+  disconnectExcelFile: () => Promise<void>
+  /** Manually download the data as .xlsx (works everywhere). */
+  exportExcel: () => void
+  /** Manually restore data from an uploaded .xlsx file (works everywhere). */
+  importExcelFile: (file: File) => Promise<void>
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null)
@@ -162,20 +202,86 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false)
   const firstSave = useRef(true)
 
-  // Load + process recurring on mount
+  // --- Excel file storage state ---
+  const [fileStatus, setFileStatus] = useState<FileStatus>({
+    supported: false,
+    connected: false,
+    fileName: null,
+    needsPermission: false,
+    lastSaved: null,
+  })
+  // The connected file handle (kept in a ref so the auto-save interval can use it).
+  const handleRef = useRef<FileSystemFileHandle | null>(null)
+  // Latest data, mirrored into a ref so the interval always saves current data.
+  const dataRef = useRef<AppData>(data)
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY)
-      const loaded: AppData = raw ? JSON.parse(raw) : seedData()
-      setData(processRecurring(loaded))
-    } catch {
-      setData(seedData())
-    } finally {
-      setReady(true)
+    dataRef.current = data
+  }, [data])
+
+  // Load + process recurring on mount.
+  // Prefer a previously connected Excel file; otherwise fall back to localStorage.
+  useEffect(() => {
+    let cancelled = false
+    async function load() {
+      const supported = isFileSystemSupported()
+      try {
+        if (supported) {
+          const handle = await getSavedHandle()
+          if (handle) {
+            // We have a remembered file. Read it only if permission is already granted
+            // (re-granting requires a user gesture, handled by reconnectExcelFile).
+            // @ts-expect-error queryPermission typing varies by lib version
+            const perm = (await handle.queryPermission?.({ mode: "readwrite" })) as
+              | PermissionState
+              | undefined
+            if (perm === "granted") {
+              const buffer = await readHandle(handle)
+              handleRef.current = handle
+              const loaded: AppData = buffer ? workbookToAppData(buffer) : seedData()
+              if (!cancelled) {
+                setData(processRecurring(loaded))
+                setFileStatus({
+                  supported: true,
+                  connected: true,
+                  fileName: handle.name,
+                  needsPermission: false,
+                  lastSaved: buffer ? Date.now() : null,
+                })
+                setReady(true)
+              }
+              return
+            }
+            // Remembered but needs the user to re-grant permission.
+            if (!cancelled) {
+              setFileStatus({
+                supported: true,
+                connected: false,
+                fileName: handle.name,
+                needsPermission: true,
+                lastSaved: null,
+              })
+            }
+          } else if (!cancelled) {
+            setFileStatus((s) => ({ ...s, supported: true }))
+          }
+        }
+        // Fallback: localStorage
+        const raw = localStorage.getItem(STORAGE_KEY)
+        const loaded: AppData = raw ? JSON.parse(raw) : seedData()
+        if (!cancelled) setData(processRecurring(loaded))
+      } catch {
+        if (!cancelled) setData(seedData())
+      } finally {
+        if (!cancelled) setReady(true)
+      }
+    }
+    load()
+    return () => {
+      cancelled = true
     }
   }, [])
 
-  // Persist on change
+  // Persist on change to localStorage (always, as a safety net / mobile fallback).
   useEffect(() => {
     if (!ready) return
     if (firstSave.current) {
@@ -187,6 +293,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       // ignore quota errors
     }
   }, [data, ready])
+
+  // Auto-save to the connected Excel file every 30 seconds.
+  useEffect(() => {
+    if (!ready || !fileStatus.connected) return
+    const interval = setInterval(async () => {
+      const handle = handleRef.current
+      if (!handle) return
+      const buffer = appDataToWorkbook(dataRef.current)
+      const ok = await writeHandle(handle, buffer)
+      if (ok) {
+        setFileStatus((s) => ({ ...s, lastSaved: Date.now() }))
+      }
+    }, 30000)
+    return () => clearInterval(interval)
+  }, [ready, fileStatus.connected])
+
+  // Best-effort final save when the tab is hidden/closed.
+  useEffect(() => {
+    if (!fileStatus.connected) return
+    const onHide = () => {
+      const handle = handleRef.current
+      if (!handle) return
+      const buffer = appDataToWorkbook(dataRef.current)
+      void writeHandle(handle, buffer)
+    }
+    document.addEventListener("visibilitychange", onHide)
+    return () => document.removeEventListener("visibilitychange", onHide)
+  }, [fileStatus.connected])
 
   const addExpense = useCallback<StoreContextValue["addExpense"]>((e) => {
     setData((d) => ({
@@ -310,6 +444,82 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const resetAll = useCallback<StoreContextValue["resetAll"]>(() => {
     const seeded = seedData()
     setData(seeded)
+  }, [])
+
+  // --- Excel file operations ---
+
+  const connectExcelFile = useCallback<StoreContextValue["connectExcelFile"]>(async () => {
+    const handle = await pickExcelFile()
+    if (!handle) return
+    const granted = await ensurePermission(handle, "readwrite")
+    if (!granted) return
+    // If the chosen file already has data, restore from it; otherwise seed it
+    // with the current data immediately.
+    const buffer = await readHandle(handle)
+    if (buffer) {
+      setData(processRecurring(workbookToAppData(buffer)))
+    } else {
+      await writeHandle(handle, appDataToWorkbook(dataRef.current))
+    }
+    handleRef.current = handle
+    setFileStatus({
+      supported: true,
+      connected: true,
+      fileName: handle.name,
+      needsPermission: false,
+      lastSaved: Date.now(),
+    })
+  }, [])
+
+  const reconnectExcelFile = useCallback<StoreContextValue["reconnectExcelFile"]>(async () => {
+    const handle = await getSavedHandle()
+    if (!handle) return
+    const granted = await ensurePermission(handle, "readwrite")
+    if (!granted) return
+    const buffer = await readHandle(handle)
+    if (buffer) {
+      setData(processRecurring(workbookToAppData(buffer)))
+    }
+    handleRef.current = handle
+    setFileStatus({
+      supported: true,
+      connected: true,
+      fileName: handle.name,
+      needsPermission: false,
+      lastSaved: buffer ? Date.now() : null,
+    })
+  }, [])
+
+  const disconnectExcelFile = useCallback<StoreContextValue["disconnectExcelFile"]>(async () => {
+    // Save once more before forgetting the file.
+    const handle = handleRef.current
+    if (handle) {
+      await writeHandle(handle, appDataToWorkbook(dataRef.current))
+    }
+    await clearSavedHandle()
+    handleRef.current = null
+    setFileStatus((s) => ({
+      ...s,
+      connected: false,
+      fileName: null,
+      needsPermission: false,
+      lastSaved: null,
+    }))
+  }, [])
+
+  const exportExcel = useCallback<StoreContextValue["exportExcel"]>(() => {
+    downloadExcel(dataRef.current)
+  }, [])
+
+  const importExcelFile = useCallback<StoreContextValue["importExcelFile"]>(async (file) => {
+    const imported = await readExcelFile(file)
+    setData(processRecurring(imported))
+    // If a file is connected, write the imported data straight back to it.
+    const handle = handleRef.current
+    if (handle) {
+      await writeHandle(handle, appDataToWorkbook(imported))
+      setFileStatus((s) => ({ ...s, lastSaved: Date.now() }))
+    }
   }, [])
 
   const value = useMemo<StoreContextValue>(
